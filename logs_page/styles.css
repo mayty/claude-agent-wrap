@@ -262,6 +262,12 @@ pre::-webkit-scrollbar-corner { background: transparent; }
 .modal-close { background: none; border: none; color: var(--muted); cursor: pointer;
                font-size: 16px; line-height: 1; padding: 4px 8px; border-radius: 5px; }
 .modal-close:hover { background: var(--border); color: var(--fg); }
+/* Header copy button: the close button's quiet idiom, plus the shared copy
+   affordance's accent flash while copyText() shows the confirm tick. */
+.modal-copy { background: none; border: none; color: var(--muted); cursor: pointer;
+              font-size: 16px; line-height: 1; padding: 4px 8px; border-radius: 5px; }
+.modal-copy:hover { background: var(--border); color: var(--fg); }
+.modal-copy.copied { color: var(--accent); }
 
 /* Scroll-to-bottom/top buttons — sticky inside the chat column so they float
    above the content rather than scrolling with it. */

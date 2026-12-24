@@ -1,11 +1,10 @@
 # This file has been edited with the assistance of an AI tool.
 """Tests for the litellm-bedrock provider."""
 
-import html
 import json
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import httpx2
@@ -14,7 +13,10 @@ import pytest
 from agent_wrap.domain.display.service import DisplayService
 from agent_wrap.domain.providers import litellm_bedrock as provider_module
 from agent_wrap.domain.providers.base import Provider
-from agent_wrap.domain.providers.litellm_bedrock.constants import DEFAULT_REGION_LABEL
+from agent_wrap.domain.providers.litellm_bedrock.constants import (
+    DEFAULT_REGION_LABEL,
+    PRICING_URL,
+)
 from agent_wrap.domain.providers.litellm_bedrock.provider import (
     _BedrockPricing,
 )
@@ -83,162 +85,154 @@ def test_bedrock_secret_description(bedrock: Provider):
     assert p.required_secrets() == [("api_key", p.secret_description)]
 
 
-def _row(name: str, keys: list[str]) -> str:
-    """One pricing-table row: a model name plus its priceOf placeholders."""
-    cells = "".join(
-        f"<td>{{priceOf!bedrockfoundationmodels/bedrockfoundationmodels!{k}}}</td>" for k in keys
-    )
-    return f"<tr><td>{name}</td>{cells}</tr>"
-
-
-_FIVE_COLUMN_KEYS = ("IN", "OUT", "CW5", "CW1", "CR")
-
-# A minimal page with the 5-column schema (in, out, cw_5m, cw_1h, cr): an
-# existing family plus the new Fable family that the old fixed opus|sonnet|haiku
-# regex would have skipped.
-_PAGE_HTML = (
-    "<table>"
-    + _row("Claude Opus 4.8", ["O_IN", "O_OUT", "O_CW5", "O_CW1", "O_CR"])
-    + _row("Claude Fable 5", ["F_IN", "F_OUT", "F_CW5", "F_CW1", "F_CR"])
-    + "</table>"
-)
-
-
-def test_scrape_model_keys_includes_fable():
-    keys = _BedrockPricing.scrape_model_keys(_PAGE_HTML)
-    assert "claude-opus-4-8" in keys
-    assert "claude-fable-5" in keys
-
-
-def _sectioned_page(first: str, second: str) -> str:
-    """Return a page pricing the same model under two ``<h2>`` tiers, in the order given."""
-    heading = {
-        "geo": "Geo and In-region Cross-region Inference",
-        "global": "Global Cross-region Inference",
-    }
-    return "".join(
-        f"<h2>{heading[tier]}</h2><table>"
-        + _row("Claude Opus 4.8", [f"{tier[0].upper()}_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table>"
-        for tier in (first, second)
-    )
-
-
-@pytest.mark.parametrize(("first", "second"), [("global", "geo"), ("geo", "global")])
-def test_scrape_model_keys_prefers_the_geo_section(first: str, second: str) -> None:
-    """A model listed under both tiers is priced from geo, whichever heading came first."""
-    keys = _BedrockPricing.scrape_model_keys(_sectioned_page(first, second))
-    _, price_keys = keys["claude-opus-4-8"]
-    assert price_keys[0].startswith("G_")
-
-
-def test_scrape_model_keys_defaults_to_global_without_a_heading() -> None:
-    keys = _BedrockPricing.scrape_model_keys(_PAGE_HTML)
-    assert keys["claude-opus-4-8"][1] == ["O_IN", "O_OUT", "O_CW5", "O_CW1", "O_CR"]
-
-
-def test_scrape_model_keys_ignores_an_unrelated_heading() -> None:
-    """Only the two named headings switch tier; any other <h2> leaves it alone."""
-    page = (
-        "<h2>Geo and In-region Cross-region Inference</h2>"
-        "<h2>Provisioned Throughput</h2>"
-        "<table>" + _row("Claude Opus 4.8", [f"E_{k}" for k in _FIVE_COLUMN_KEYS]) + "</table>"
-    )
-    _, price_keys = _BedrockPricing.scrape_model_keys(page)["claude-opus-4-8"]
-    assert price_keys == ["E_IN", "E_OUT", "E_CW5", "E_CW1", "E_CR"]
-
-
-def test_scrape_model_keys_reads_markup_the_page_embedded_as_json() -> None:
-    """The page carries part of itself JSON-escaped; the tags must be real before parsing."""
-    page = "<table>" + _row("Claude Fable 5", [f"F_{k}" for k in _FIVE_COLUMN_KEYS]) + "</table>"
-    escaped = page.replace("<", "\\u003c").replace(">", "\\u003e")
-    assert _BedrockPricing.scrape_model_keys(escaped) == _BedrockPricing.scrape_model_keys(page)
-
-
-def test_scrape_model_keys_reads_the_markup_attribute() -> None:
-    """
-    The live layout: tables inside ``data-pricing-markup``, beside ``&quot;``-laden JSON.
-
-    Decoding entities over the raw page ends ``data-tokens`` early and loses every row.
-    """
-    fragment = (
-        "<h2>Geo and In-region Cross-region Inference</h2><table>"
-        + _row("Claude Opus 5.5", [f"G_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table>"
-    )
-    page = (
-        '<div data-tokens="[&quot;a&quot;,&quot;b&quot;]" '
-        f'data-pricing-markup="{html.escape(fragment)}"></div>'
-    )
-    _, price_keys = _BedrockPricing.scrape_model_keys(page)["claude-opus-5-5"]
-    assert price_keys == [f"G_{k}" for k in _FIVE_COLUMN_KEYS]
-
-
-def test_scrape_model_keys_reads_version_before_family() -> None:
-    """The geo table writes "Claude 4.5 Haiku"; it is the same model, and geo still wins."""
-    page = (
-        "<h2>Global Cross-region Inference</h2><table>"
-        + _row("Claude Haiku 4.5", [f"L_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table><h2>Geo and In-region Cross-region Inference</h2><table>"
-        + _row("Claude 4.5 Haiku", [f"G_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table>"
-    )
-    _, price_keys = _BedrockPricing.scrape_model_keys(page)["claude-haiku-4-5"]
-    assert price_keys[0] == "G_IN"
-
-
-@pytest.mark.parametrize("name", ["Claude Sonnet 4.6 - Long Context", "Claude Mythos Preview**"])
-def test_scrape_model_keys_skips_a_row_that_is_not_a_plain_model(name: str) -> None:
-    page = (
-        "<table>"
-        + _row(name, [f"X_{k}" for k in _FIVE_COLUMN_KEYS])
-        + _row("Claude Sonnet 4.6", [f"S_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table>"
-    )
-    keys = _BedrockPricing.scrape_model_keys(page)
-    assert list(keys) == ["claude-sonnet-4-6"]
-    assert keys["claude-sonnet-4-6"][1][0] == "S_IN"
-
-
-def test_scrape_model_keys_allows_a_footnoted_name() -> None:
-    page = "<table>" + _row("Claude Mythos 5**", list(_FIVE_COLUMN_KEYS)) + "</table>"
-    assert "claude-mythos-5" in _BedrockPricing.scrape_model_keys(page)
-
-
-def test_scrape_model_keys_accepts_the_unhyphenated_heading() -> None:
-    page = (
-        "<h2>Geo and In-region Cross-region Inference</h2>"
-        "<h2>Global Cross region Inference</h2><table>"
-        + _row("Claude Opus 4.8", [f"L_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table><h2>Geo and In-region Cross-region Inference</h2><table>"
-        + _row("Claude Opus 4.8", [f"G_{k}" for k in _FIVE_COLUMN_KEYS])
-        + "</table>"
-    )
-    # Were the unhyphenated heading ignored, both rows would sit in geo and the first win.
-    _, price_keys = _BedrockPricing.scrape_model_keys(page)["claude-opus-4-8"]
-    assert price_keys[0] == "G_IN"
-
-
-def test_build_pricing_table_resolves_fable_row():
-    data_json = {
-        "regions": {
-            "US East (N. Virginia)": {
-                "F_IN": {"price": "10.0"},
-                "F_OUT": {"price": "50.0"},
-                "F_CW5": {"price": "12.5"},
-                "F_CW1": {"price": "20.0"},
-                "F_CR": {"price": "1.0"},
+def _offer(*rows: tuple[str, str, str, float, str]) -> dict[str, Any]:
+    products = {}
+    terms = {}
+    for index, (model, inference_type, description, price, feature) in enumerate(rows):
+        sku = f"sku-{index}"
+        products[sku] = {
+            "attributes": {
+                "model": model,
+                "feature": feature,
+                "inferenceType": inference_type,
             }
         }
-    }
-    table = _BedrockPricing.build_pricing_table(_PAGE_HTML, data_json, "US East (N. Virginia)")
-    assert table["claude-fable-5"] == {
+        terms[sku] = {
+            f"term-{index}": {
+                "priceDimensions": {
+                    f"dim-{index}": {
+                        "description": description,
+                        "unit": "1M tokens",
+                        "pricePerUnit": {"USD": str(price)},
+                    }
+                }
+            }
+        }
+    return {"products": products, "terms": {"OnDemand": terms}}
+
+
+def _tier_rows(
+    model: str,
+    input_price: float,
+    tier: str,
+    *,
+    feature: str = "On-demand Inference",
+    long_context: bool = False,
+) -> list[tuple[str, str, str, float, str]]:
+    suffix = (", Global" if tier == "global" else "") + (", Long Context" if long_context else "")
+    return [
+        (model, "Input tokens", f"Input Tokens - Standard{suffix}", input_price, feature),
+        (model, "Output tokens", f"Output Tokens - Standard{suffix}", input_price * 5, feature),
+        (
+            model,
+            "Prompt cache write input tokens",
+            f"Cache Write Tokens - Standard{suffix}",
+            input_price * 1.25,
+            feature,
+        ),
+        (
+            model,
+            "Prompt cache write input tokens",
+            f"Cache Write Tokens (1h TTL) - Standard{suffix}",
+            input_price * 2,
+            feature,
+        ),
+        (
+            model,
+            "Prompt cache read input tokens",
+            f"Cache Read Tokens - Standard{suffix}",
+            input_price / 10,
+            feature,
+        ),
+    ]
+
+
+@pytest.mark.parametrize("tiers", [("regional", "global"), ("global", "regional")])
+def test_build_pricing_table_prefers_regional_rates(tiers: tuple[str, str]) -> None:
+    rows = []
+    for tier in tiers:
+        rows.extend(_tier_rows("Claude Opus 4.8", 10.0 if tier == "regional" else 8.0, tier))
+
+    table = _BedrockPricing.build_pricing_table(_offer(*rows))
+
+    assert table["claude-opus-4-8"] == {
         "in": 10.0,
         "out": 50.0,
         "cw_5m": 12.5,
         "cw_1h": 20.0,
         "cr": 1.0,
     }
+
+
+def test_build_pricing_table_falls_back_to_global_rates() -> None:
+    table = _BedrockPricing.build_pricing_table(
+        _offer(*_tier_rows("Claude Fable 5", 8.0, "global"))
+    )
+    assert table["claude-fable-5"]["in"] == 8.0
+    assert table["claude-fable-5"]["cw_1h"] == 16.0
+
+
+def test_build_pricing_table_splits_the_cache_write_ttls() -> None:
+    table = _BedrockPricing.build_pricing_table(
+        _offer(*_tier_rows("Claude Sonnet 4.6", 10.0, "regional"))
+    )
+    row = table["claude-sonnet-4-6"]
+    assert row["cw_5m"] == 12.5
+    assert row["cw_1h"] == 20.0
+
+
+def test_build_pricing_table_drops_a_model_missing_a_rate() -> None:
+    rows = [
+        row
+        for row in _tier_rows("Claude Sonnet 4.6", 10.0, "regional")
+        if not row[2].startswith("Cache Write Tokens (1h TTL)")
+    ]
+    assert _BedrockPricing.build_pricing_table(_offer(*rows)) == {}
+
+
+def test_build_pricing_table_ignores_non_on_demand_and_non_claude_products() -> None:
+    rows = [
+        *_tier_rows("Claude Sonnet 5", 10.0, "regional", feature="Batch Inference"),
+        *_tier_rows(
+            "Claude Opus 5",
+            10.0,
+            "regional",
+            feature="Provisioned Throughput Inference",
+        ),
+        *_tier_rows("Other Model", 10.0, "regional"),
+    ]
+    assert _BedrockPricing.build_pricing_table(_offer(*rows)) == {}
+
+
+def test_build_pricing_table_ignores_long_context_rates() -> None:
+    rows = [
+        *_tier_rows("Claude Haiku 5.5", 10.0, "regional"),
+        *_tier_rows("Claude Haiku 5.5", 5.0, "regional", long_context=True),
+        *_tier_rows("Claude Sonnet 5", 10.0, "regional", long_context=True),
+    ]
+
+    table = _BedrockPricing.build_pricing_table(_offer(*rows))
+
+    assert set(table) == {"claude-haiku-5-5"}
+    assert table["claude-haiku-5-5"]["in"] == 10.0
+
+
+def test_build_pricing_table_reads_version_before_family() -> None:
+    table = _BedrockPricing.build_pricing_table(
+        _offer(*_tier_rows("Claude 4.5 Haiku", 10.0, "regional"))
+    )
+    assert "claude-haiku-4-5" in table
+
+
+def test_scrape_fetches_the_offer_file(mocker: pytest_mock.MockFixture) -> None:
+    http_get = mocker.patch.object(PricingCache, "http_get", autospec=True)
+    http_get.return_value = _offer_json()
+
+    prices, extra = _BedrockPricing.scrape()
+
+    http_get.assert_called_once_with(PRICING_URL)
+    assert prices["claude-opus-4-8"]["in"] == 3.0
+    assert extra == {"region": DEFAULT_REGION_LABEL}
 
 
 def _fresh_cache(tmp_path: Path) -> Path:
@@ -257,26 +251,8 @@ def _fresh_cache(tmp_path: Path) -> Path:
     return cache_path
 
 
-def _price_data_json() -> bytes:
-    """Return the AWS metered-unit JSON needed to resolve the _PAGE_HTML rows."""
-    return json.dumps(
-        {
-            "regions": {
-                DEFAULT_REGION_LABEL: {
-                    "O_IN": {"price": "3.0"},
-                    "O_OUT": {"price": "15.0"},
-                    "O_CW5": {"price": "3.75"},
-                    "O_CW1": {"price": "4.5"},
-                    "O_CR": {"price": "0.3"},
-                    "F_IN": {"price": "10.0"},
-                    "F_OUT": {"price": "50.0"},
-                    "F_CW5": {"price": "12.5"},
-                    "F_CW1": {"price": "20.0"},
-                    "F_CR": {"price": "1.0"},
-                }
-            }
-        }
-    ).encode()
+def _offer_json() -> bytes:
+    return json.dumps(_offer(*_tier_rows("Claude Opus 4.8", 3.0, "regional"))).encode()
 
 
 def test_load_prices_serves_fresh_cache_without_fetching(
@@ -295,7 +271,7 @@ def test_load_prices_force_refetches_fresh_cache(tmp_path: Path, mocker: pytest_
     """``refresh_pricing_data=True`` bypasses even a brand-new cache and re-fetches."""
     cache_path = _fresh_cache(tmp_path)
     http_get = mocker.patch.object(PricingCache, "http_get", autospec=True)
-    http_get.side_effect = [_PAGE_HTML.encode(), _price_data_json()]
+    http_get.return_value = _offer_json()
 
     display = Mock(spec=DisplayService)
 
@@ -303,10 +279,10 @@ def test_load_prices_force_refetches_fresh_cache(tmp_path: Path, mocker: pytest_
         cache_path, display, "litellm-bedrock", refresh_pricing_data=True
     )
 
-    # Freshly built from the mocked page, not the cached placeholder row.
+    # Freshly built from the mocked offer file, not the cached placeholder row.
     assert prices["claude-opus-4-8"]["in"] == 3.0
     assert "claude-sonnet-4-5" not in prices
-    assert http_get.call_count == 2
+    http_get.assert_called_once()
     display.error.assert_not_called()
 
 
@@ -330,13 +306,13 @@ def test_load_prices_reports_fetch_failure_and_serves_stale_cache(
     assert "stale cached prices" in message
 
 
-def test_load_prices_reports_unparseable_page_without_cache(
+def test_load_prices_reports_unparseable_feed_without_cache(
     tmp_path: Path, mocker: pytest_mock.MockFixture
 ):
-    """A page the scraper finds nothing on is an error, not a provider that costs nothing."""
+    """An offer the scraper finds nothing in is an error, not a provider that costs nothing."""
     cache_path = tmp_path / "pricing.json"
     http_get = mocker.patch.object(PricingCache, "http_get", autospec=True)
-    http_get.side_effect = [b"<html>redesigned</html>", _price_data_json()]
+    http_get.return_value = json.dumps(_offer()).encode()
     display = Mock(spec=DisplayService)
 
     prices = _BedrockPricing.load_prices(cache_path, display, "litellm-bedrock")
