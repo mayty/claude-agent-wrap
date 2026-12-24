@@ -4,23 +4,16 @@
 import json
 from typing import TYPE_CHECKING, Any, ClassVar, override
 
-from bs4 import BeautifulSoup
-
 from agent_wrap.domain.providers.base import Provider
-from agent_wrap.domain.providers.constants import HTML_PARSER
 from agent_wrap.domain.providers.litellm_bedrock.constants import (
+    CACHE_WRITE_INFERENCE_TYPE,
     DEFAULT_REGION_LABEL,
-    GEO_SECTION,
-    GLOBAL_SECTION,
-    JSON_ESCAPED_MARKUP,
-    MODEL_KEY_RE,
+    INFERENCE_FIELDS,
     MODEL_NAME_RE,
-    PRICING_DATA_URL,
-    PRICING_MARKUP_ATTR,
-    PRICING_PAGE_URL,
-    PRICING_SCHEMAS,
-    SECTION_HEADING_RE,
-    SECTION_RANK,
+    ON_DEMAND_FEATURE,
+    PRICE_UNIT,
+    PRICING_URL,
+    REQUIRED_PRICE_FIELDS,
 )
 from agent_wrap.domain.providers.pricing import PricingCache
 
@@ -32,86 +25,78 @@ if TYPE_CHECKING:
 
 
 class _BedrockPricing:
-    """Scrapes AWS Bedrock pricing and caches the result."""
+    """Fetches AWS Bedrock Claude prices and caches the result."""
 
     @staticmethod
-    def scrape_model_keys(page_html: str) -> dict[str, tuple[tuple[str, ...], list[str]]]:
-        """
-        Map each Claude model on the pricing page to its column schema and price keys.
-
-        Headings and rows are walked in document order, so the ``<h2>`` a row sits under
-        is simply whichever one came before it -- the tier a price belongs to, which no
-        amount of looking at the row alone can tell.
-        """
-        page = BeautifulSoup(page_html, HTML_PARSER)
-        fragments = [
-            str(el[PRICING_MARKUP_ATTR]) for el in page.select(f"[{PRICING_MARKUP_ATTR}]")
-        ] or [page_html]
-        src = "".join(fragments)
-        for escaped, literal in JSON_ESCAPED_MARKUP:
-            src = src.replace(escaped, literal)
-
-        section = GLOBAL_SECTION
-        out: dict[str, tuple[int, tuple[str, ...], list[str]]] = {}
-        for node in BeautifulSoup(src, HTML_PARSER).find_all(["h2", "tr"]):
-            text = node.get_text(" ", strip=True)
-            if node.name == "h2":
-                if SECTION_HEADING_RE.match(text):
-                    section = GEO_SECTION if text.lower().startswith("geo") else GLOBAL_SECTION
-                continue
-            name_cell = node.find("td")
-            if name_cell is None:
-                continue
-            nm = MODEL_NAME_RE.match(name_cell.get_text(" ", strip=True))
-            if not nm:
-                continue
-            keys = MODEL_KEY_RE.findall(text)
-            schema = PRICING_SCHEMAS.get(len(keys))
-            if schema is None:
-                continue
-            tier_rank = SECTION_RANK[section]
-            family = nm.group("family") or nm.group("family_last")
-            version = nm.group("version") or nm.group("version_first")
-            canonical = f"claude-{family.lower()}-{version.replace('.', '-')}"
-            prev = out.get(canonical)
-            if prev is None or tier_rank > prev[0]:
-                out[canonical] = (tier_rank, schema, keys)
-        return {k: (s, ks) for k, (_, s, ks) in out.items()}
+    def _model_key(attributes: dict[str, Any]) -> str | None:
+        match = MODEL_NAME_RE.match(attributes.get("model", ""))
+        if match is None:
+            return None
+        family = match.group("family") or match.group("family_last")
+        version = match.group("version") or match.group("version_first")
+        return f"claude-{family.lower()}-{version.replace('.', '-')}"
 
     @staticmethod
-    def build_pricing_table(
-        page_html: str, data_json: dict[str, Any], region_label: str
-    ) -> dict[str, dict[str, float]]:
-        region = data_json.get("regions", {}).get(region_label) or {}
-        keys_by_model = _BedrockPricing.scrape_model_keys(page_html)
+    def _price_field(inference_type: str, description: str) -> str | None:
+        if inference_type == CACHE_WRITE_INFERENCE_TYPE:
+            marker = description.lower()
+            return "cw_1h" if ("1h" in marker or "1 hour" in marker) else "cw_5m"
+        return INFERENCE_FIELDS.get(inference_type)
 
+    @staticmethod
+    def _rate(
+        attributes: dict[str, Any], dimension: dict[str, Any]
+    ) -> tuple[str, str, float] | None:
+        description = dimension.get("description", "")
+        if "Long Context" in description or dimension.get("unit") != PRICE_UNIT:
+            return None
+        field = _BedrockPricing._price_field(attributes.get("inferenceType", ""), description)
+        if field is None:
+            return None
+        try:
+            price = float(dimension["pricePerUnit"]["USD"])
+        except KeyError, TypeError, ValueError:
+            return None
+        tier = "global" if "Global" in description else "regional"
+        return field, tier, price
+
+    @staticmethod
+    def _collect_rates(
+        data_json: dict[str, Any],
+    ) -> dict[str, dict[str, dict[str, float]]]:
+        rates: dict[str, dict[str, dict[str, float]]] = {}
+        on_demand = data_json.get("terms", {}).get("OnDemand", {})
+        for sku, product in data_json.get("products", {}).items():
+            attributes = product.get("attributes", {})
+            if attributes.get("feature") != ON_DEMAND_FEATURE:
+                continue
+            canonical = _BedrockPricing._model_key(attributes)
+            if canonical is None:
+                continue
+            for term in on_demand.get(sku, {}).values():
+                for dimension in term.get("priceDimensions", {}).values():
+                    rate = _BedrockPricing._rate(attributes, dimension)
+                    if rate is None:
+                        continue
+                    field, tier, price = rate
+                    rates.setdefault(canonical, {}).setdefault(tier, {})[field] = price
+        return rates
+
+    @staticmethod
+    def build_pricing_table(data_json: dict[str, Any]) -> dict[str, dict[str, float]]:
         table: dict[str, dict[str, float]] = {}
-        for canonical, (schema, keys) in keys_by_model.items():
-            cols = dict(zip(schema, keys, strict=True))
-            try:
-                row = {
-                    "in": float(region[cols["in"]]["price"]),
-                    "out": float(region[cols["out"]]["price"]),
-                    "cw_5m": float(region[cols["cw_5m"]]["price"]),
-                    "cw_1h": float(region[cols["cw_1h"]]["price"]),
-                    "cr": float(region[cols["cr"]]["price"]),
-                }
-            except KeyError, TypeError, ValueError:
-                continue
-            table[canonical] = row
+        for canonical, tiers in _BedrockPricing._collect_rates(data_json).items():
+            for tier in ("regional", "global"):
+                row = tiers.get(tier)
+                if row is not None and all(field in row for field in REQUIRED_PRICE_FIELDS):
+                    table[canonical] = {field: row[field] for field in REQUIRED_PRICE_FIELDS}
+                    break
         return table
 
     @staticmethod
     def scrape() -> tuple[PriceTable, dict[str, Any]]:
-        """
-        Join the pricing page's placeholders against the metered-unit map. Two fetches.
-
-        The region travels into the cached document so a table scraped for one region is
-        not served for another -- see ``load_prices``.
-        """
-        page = PricingCache.http_get(PRICING_PAGE_URL).decode("utf-8", errors="replace")
-        data = json.loads(PricingCache.http_get(PRICING_DATA_URL))
-        prices = _BedrockPricing.build_pricing_table(page, data, DEFAULT_REGION_LABEL)
+        data = json.loads(PricingCache.http_get(PRICING_URL))
+        prices = _BedrockPricing.build_pricing_table(data)
         return prices, {"region": DEFAULT_REGION_LABEL}
 
     @staticmethod
