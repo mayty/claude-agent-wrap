@@ -45,4 +45,4 @@ See [`config.yaml`](config.yaml) for the LiteLLM proxy config — a Bedrock wild
 
 ## Pricing
 
-Pricing used by `agent stats` is **live-scraped** from AWS's public Bedrock pricing page, cached for 7 days. If the scrape fails (page unreachable, or AWS changes the page's markup), it silently falls back to the stale cache, or to unknown/`$0` cost if no cache exists yet.
+Pricing used by `agent stats` is **fetched live** from the public AWS Price List API's `AmazonBedrockFoundationModels` offer, cached for 7 days. If the fetch fails (API unreachable, or AWS changes the offer's layout), it silently falls back to the stale cache, or to unknown/`$0` cost if no cache exists yet.

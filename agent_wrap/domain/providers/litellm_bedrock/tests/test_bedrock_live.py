@@ -1,8 +1,8 @@
 # This file has been created with the assistance of an AI tool.
 """
-The Bedrock scraper against the real AWS pricing page. Deselected by default.
+The Bedrock pricing reader against AWS's real Price List API offer. Deselected by default.
 
-These assert invariants, not prices: a repricing must not fail them, but a page layout
+These assert invariants, not prices: a repricing must not fail them, but a feed layout
 the parser no longer understands must -- it yields an empty or column-shifted table.
 """
 

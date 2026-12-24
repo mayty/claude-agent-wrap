@@ -8,7 +8,7 @@ the [release notes style guide](releases/styleguide.md).
 ## [0.12.4](releases/0.12.4.md) — 2026-12-24
 
 The `agent logs` detail dialog has a new copy button. The button copies the raw JSON of
-the record to the clipboard.
+the record to the clipboard. Fixed Bedrock pricing parsing.
 
 ## [0.12.3](releases/0.12.3.md) — 2026-10-26
 
