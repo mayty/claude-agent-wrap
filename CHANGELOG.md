@@ -5,6 +5,11 @@ Full release notes live per version under [`releases/`](releases/). Each entry b
 links to the complete notes for that release, newest first. New notes should follow
 the [release notes style guide](releases/styleguide.md).
 
+## [0.12.4](releases/0.12.4.md) — 2026-12-24
+
+The `agent logs` detail dialog has a new copy button. The button copies the raw JSON of
+the record to the clipboard.
+
 ## [0.12.3](releases/0.12.3.md) — 2026-10-26
 
 DeepSeek pricing scraping is fixed. DeepSeek changed how its pricing page handles a trailing
