@@ -1657,6 +1657,18 @@ function openModal(r, displayIdx) {
   const modal = el("div", "modal");
   const head = el("div", "modal-head");
   head.appendChild(captionEl(r, displayIdx));
+
+  // Copy the hydrated record the dialog renders: raw JSON, pretty-printed. Appended
+  // before the close button so the caption stays left and both buttons sit right.
+  const copy = el("button", "modal-copy", "⧉");
+  copy.title = "Copy raw JSON";
+  copy.setAttribute("aria-label", "Copy raw JSON");
+  copy.onclick = (e) => {
+    e.stopPropagation();
+    copyText(JSON.stringify(r, null, 2), copy);
+  };
+  head.appendChild(copy);
+
   const close = el("button", "modal-close", "✕");
   close.onclick = closeModal;
   head.appendChild(close);
